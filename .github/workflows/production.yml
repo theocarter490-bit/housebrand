@@ -1,30 +1,28 @@
-name: Dev Deployment Workflow
+name: Deploy backend
 
+# Every push to "production" deploys to the server: deploy.sh pulls the branch, builds the Docker
+# image on the server and swaps the containers (see DEPLOYMENT.md). It can also be started by hand
+# from the Actions tab ("Run workflow").
 on:
   push:
-    branches:
-      - production
+    branches: [production]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
 
 jobs:
   deploy:
+    name: Deploy to the server
     runs-on: ubuntu-latest
-
+    timeout-minutes: 60
     steps:
-      - name: SSH Deploy
-        uses: appleboy/ssh-action@master
+      - name: Run deploy.sh on the server
+        uses: appleboy/ssh-action@v1.2.5
         with:
           host: ${{ secrets.PROD_REMOTE_HOST }}
           username: ${{ secrets.PROD_REMOTE_USERNAME }}
           key: ${{ secrets.PROD_REMOTE_SSH_PRIVATE_KEY }}
-          script: |
-            cd /var/www/house-brand
-            git reset --hard
-            git pull origin production
-            composer install
-            export NVM_DIR=~/.nvm
-            source ~/.nvm/nvm.sh
-            composer install
-            npm install
-            npm run prod
-            php artisan migrate
-            php artisan o:c
+          command_timeout: 50m
+          script: DEPLOY_BRANCH=production bash /var/www/html/housebrand/backend/deploy.sh

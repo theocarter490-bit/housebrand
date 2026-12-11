@@ -1,0 +1,89 @@
+# HouseBrand backend (Laravel). How it is deployed: see DEPLOYMENT.md.
+# The code and the built admin assets are inside the image. What changes on the server stays in
+# this folder: .env, storage/ (uploads, logs, sessions) and lang/ (translations edited in the admin).
+#
+# docker compose also reads .env for the ${...} values below, e.g. HB_BACKEND_PORT=8081 or
+# COMPOSE_PROFILES=queue (starts the queue worker; only needed if QUEUE_CONNECTION is not "sync").
+
+name: housebrand-backend
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-laravel: &laravel
+  image: housebrand-backend:latest
+  restart: unless-stopped
+  extra_hosts:
+    # Reach MariaDB and other services on the host: DB_HOST=host.docker.internal in .env.
+    - "host.docker.internal:host-gateway"
+  volumes:
+    # Writable on purpose: the admin "General settings" page saves APP_TIMEZONE into .env.
+    - ./.env:/var/www/html/.env
+    - ./storage:/var/www/html/storage
+    - ./lang:/var/www/html/lang
+  logging: *logging
+
+services:
+  app:
+    <<: *laravel
+    build:
+      context: .
+      secrets:
+        - laravel_env
+    ports:
+      # Only on 127.0.0.1: the host's Apache proxies hq-staging.housebrands.com to this port.
+      - "127.0.0.1:${HB_BACKEND_PORT:-8081}:80"
+    depends_on:
+      - redis
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost/robots.txt"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # Runs Laravel's scheduler (app:event-notify-schedule every minute) instead of a host cron entry.
+  scheduler:
+    <<: *laravel
+    command: ["php", "artisan", "schedule:work"]
+    user: www-data
+    init: true
+    pull_policy: never
+    depends_on:
+      - app
+
+  # Optional queue worker: enable with COMPOSE_PROFILES=queue in .env.
+  queue:
+    <<: *laravel
+    command: ["php", "artisan", "queue:work", "--sleep=3", "--tries=3", "--max-time=3600"]
+    user: www-data
+    init: true
+    pull_policy: never
+    profiles: ["queue"]
+    depends_on:
+      - app
+
+  # Cache store (CACHE_DRIVER uses Redis). Set REDIS_HOST=redis in .env.
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      # Uses REDIS_PASSWORD from .env; empty or "null" means no password, same as Laravel.
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command: >-
+      sh -c 'if [ -n "$$REDIS_PASSWORD" ] && [ "$$REDIS_PASSWORD" != "null" ];
+      then exec redis-server --requirepass "$$REDIS_PASSWORD";
+      else exec redis-server; fi'
+    volumes:
+      - redis-data:/data
+    logging: *logging
+
+volumes:
+  redis-data:
+
+secrets:
+  laravel_env:
+    file: ./.env

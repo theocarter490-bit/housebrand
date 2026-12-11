@@ -1,0 +1,44 @@
+name: CI backend
+
+# Builds the Docker image the same way the server does (composer install --no-dev, admin assets),
+# checks every PHP file for syntax errors and makes sure Laravel boots.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-backend-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Docker build and PHP checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Build the image
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          load: true
+          tags: housebrand-backend:ci
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: PHP syntax check
+        run: |
+          docker run --rm --entrypoint sh housebrand-backend:ci -c '
+            find app bootstrap config database routes -name "*.php" -print0 \
+              | xargs -0 -n 1 -P 4 php -l > /tmp/lint.txt 2>&1
+            status=$?
+            grep -v "^No syntax errors detected" /tmp/lint.txt || true
+            exit $status'
+
+      - name: Laravel boots
+        run: docker run --rm --entrypoint php housebrand-backend:ci artisan --version

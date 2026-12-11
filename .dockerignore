@@ -1,0 +1,24 @@
+# Keep the build context small and free of secrets/runtime data.
+# .env, storage/ and lang/ are mounted into the container by docker-compose.yml.
+.git
+.github
+.idea
+.vscode
+node_modules
+vendor
+.env
+.env.*
+!.env.example
+storage
+lang
+bootstrap/cache/*.php
+public/storage
+public/hot
+public/sitemap*.xml
+tests
+*.log
+analytics.zip
+Dockerfile
+docker-compose.yml
+deploy.sh
+DEPLOYMENT.md
