@@ -1,0 +1,52 @@
+name: HouseBrand Backend
+
+# Every push to main deploys to the server. "Run workflow" in the Actions tab deploys by hand.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to server via SSH
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.PROD_REMOTE_HOST }}
+          username: ${{ secrets.PROD_REMOTE_USERNAME }}
+          key: ${{ secrets.PROD_REMOTE_SSH_PRIVATE_KEY }}
+          command_timeout: 30m
+          script: |
+            set -e
+            cd /var/www/html/housebrand/backend
+
+            git stash
+            git fetch origin main
+            git checkout -f -B main origin/main
+            echo "==> Deploying $(git log -1 --format='%h %s')"
+
+            # The app runs as www-data (uid 33) and writes to these.
+            chown -R 33:33 storage lang .env
+
+            # Build the new image (the site keeps running meanwhile), migrate, then switch.
+            docker compose build app
+            docker compose run --rm -T -u www-data app php artisan migrate --force
+            docker compose up -d --wait || { docker compose logs --tail=100 app; exit 1; }
+
+            docker compose exec -T -u www-data app php artisan optimize:clear
+            # The sitemap is kept inside the container, so a new container needs it again.
+            docker compose exec -T -u www-data app php artisan sitemap:generate \
+              || echo "==> sitemap:generate failed"
+
+            curl -fsS -o /dev/null -H 'Host: hq-staging.housebrands.com' \
+              -H 'X-Forwarded-Proto: https' http://127.0.0.1:8081/login \
+              || { echo "==> /login did not answer"; docker compose logs --tail=100 app; exit 1; }
+            echo "==> Backend healthy"
+
+            docker image prune -f --filter label=housebrand.app=backend

@@ -20,5 +20,4 @@ tests
 analytics.zip
 Dockerfile
 docker-compose.yml
-deploy.sh
 DEPLOYMENT.md

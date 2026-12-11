@@ -21,55 +21,22 @@ MariaDB stays on the host; the containers use its socket (/run/mysqld, mounted r
 | `…/backend/storage/` | uploads (`storage/app/public/uploads`, served at `/storage`), logs, sessions, the GA4 key (`storage/app/analytics`) |
 | `…/backend/lang/` | translations; the admin edits them, so they live outside the image |
 | `/var/www/html/housebrand/frontend` | git checkout of `housebrand-frontend` + its `.env` |
-| `/var/log/housebrand/` | deploy logs |
 
 Everything else (code, `vendor/`, built admin assets) is inside the image, so `git pull` alone
 changes nothing: a deploy rebuilds the image.
 
 ## Deploying
 
-**Automatic:** push (or merge) to `main`, which is the production branch. "CI backend" runs
-first; when it passes, "Deploy backend" connects with the `PROD_REMOTE_HOST`,
-`PROD_REMOTE_USERNAME` and `PROD_REMOTE_SSH_PRIVATE_KEY` secrets and runs `deploy.sh` on the
-server for exactly the commit CI tested. If CI fails, nothing is deployed. The run log is in the
-Actions tab and in `/var/log/housebrand/deploy-backend.log`. "Run workflow" on "Deploy backend"
-deploys the latest `main` without waiting for CI.
+**Automatic:** every push (or merge) to `main` deploys. GitHub Actions runs "HouseBrand Backend"
+(`.github/workflows/deploy.yml`), which connects over SSH with the `PROD_REMOTE_HOST`,
+`PROD_REMOTE_USERNAME` and `PROD_REMOTE_SSH_PRIVATE_KEY` secrets and, in the backend folder:
+pulls `main`, builds the image (the site keeps running on the old one), runs the migrations,
+switches to the new container, clears Laravel's caches, regenerates the sitemap, checks that
+`/login` answers and removes old images. The output is in the Actions tab.
 
-`deploy.sh`:
-1. resets the checkout to the commit CI tested (when run by hand: the latest `origin/main`);
-2. builds the new image (the site keeps running on the old one);
-3. runs `php artisan migrate --force` with the new image (if it fails, nothing is switched);
-4. swaps the containers and runs `php artisan optimize:clear`;
-5. checks that `/login` answers 200; if not, it switches back to the previous image
-   (migrations are not undone);
-6. regenerates the sitemap (`public/sitemap*.xml` lives inside the container).
+**By hand:** "Run workflow" on "HouseBrand Backend" in the Actions tab.
 
-**By hand** (in the background, then follow the log):
-
-```bash
-nohup bash /var/www/html/housebrand/backend/deploy.sh >/dev/null 2>&1 &
-tail -f /var/log/housebrand/deploy-backend.log
-```
-
-Options: `--no-pull` deploys the checkout as it is; `DEPLOY_BRANCH=<branch>` deploys another
-branch and `DEPLOY_SHA=<commit>` a given commit of it; `HB_PULL_BASE_IMAGES=1` also refreshes the
-PHP/Node base images (security updates).
-
-**Rollback** to the image that ran before the last deploy:
-
-```bash
-cd /var/www/html/housebrand/backend
-docker image tag housebrand-backend:previous housebrand-backend:latest
-docker compose up -d --no-build
-```
-
-For anything older, revert the commit on `main` and let the deploy run.
-
-## CI
-
-`.github/workflows/ci.yml` runs on pull requests and pushes to `main`: it builds the image the
-same way the server does, checks every PHP file for syntax errors and makes sure Laravel boots.
-A successful run for a push to `main` starts the deploy (`production.yml`).
+**Going back:** revert the bad commit on `main` and push; that deploys the code before it.
 
 ## Everyday commands
 
@@ -98,7 +65,7 @@ Run artisan as `-u www-data`: files created as root in `storage/` break the site
 | `CACHE_DRIVER` | `redis` | the app uses cache tags: `file` and `database` fail, `array` keeps nothing between requests, `phpredis` is not a store name |
 | `APP_TIMEZONE` | e.g. `UTC` | must be set: the event reminder job, which the scheduler runs every minute, fails without it |
 | `FILESYSTEM_DISK` | `public` | uploads stay on the server in `storage/app/public`; `s3` stores them in the `AWS_BUCKET` bucket instead |
-| `HB_BACKEND_PORT` | `8081` (default) | port on 127.0.0.1 that Apache proxies to |
+| `HB_BACKEND_PORT` | `8081` (default) | port on 127.0.0.1 that Apache proxies to (also used by the check in `deploy.yml`) |
 | `COMPOSE_PROFILES` | empty, `scheduler`, `queue`, or `scheduler,queue` | `scheduler` runs the scheduled jobs, today only the event reminders: real emails to each event's owner and audience. `queue` is only needed if `QUEUE_CONNECTION` is not `sync`. Taking a profile out again does not stop its running container: `docker compose rm -sf scheduler` (or `queue`). |
 
 **MariaDB restarts.** The containers keep seeing the socket as long as the host does not delete
@@ -239,7 +206,7 @@ echo "commits=$C fetch=$R fe-env=$(test -f $F/.env && echo ok) | $V | old-edits:
 ```
 
 Check in that line: `commits=` shows the current `main` of both repos; `fetch=` is
-`+refs/heads/*:refs/remotes/origin/*` for both (`deploy.sh` fetches `origin/main`); the
+`+refs/heads/*:refs/remotes/origin/*` for both (the deploy fetches `origin/main`); the
 `.env` values are as above; `old-edits` lists code changed on the server without a commit, which
 the new images would not have (only `storage/logs/laravel.log` on 2026-12-11, which is harmless).
 
@@ -329,7 +296,7 @@ docker compose exec -T -u www-data app php artisan migrate --force
 unset MYSQL_PWD
 ```
 
-`deploy.sh` runs the migrations on every deploy and stops at the first failure, so the
+Every deploy runs the migrations and stops at the first failure, so the
 migrations must be clean before step 5.
 
 ### 4. Switch over
@@ -424,14 +391,11 @@ Check in a browser: staging home page, product images (URLs under
 `hq-staging.housebrands.com/storage/...`), admin login, and upload a test image (it must appear
 in `storage/app/public/uploads`).
 
-### 5. Turn on the automatic deploys
+### 5. Automatic deploys
 
-`main` is the production branch (decided on 2026-12-11; the old workflows used a `production`
-branch, which no longer existed on GitHub). Once the workflows that deploy after CI are on `main`,
-every push to `main` deploys: "CI backend" / "CI frontend", then "Deploy backend" / "Deploy
-frontend" run `deploy.sh` in the new folders, which rebuilds, migrates, swaps the containers
-(a few seconds of restart, none if the image did not change) and checks them. Follow it in the
-Actions tab or with `tail -f /var/log/housebrand/deploy-*.log`.
+`main` is the production branch (decided on 2026-12-11). Every push to `main` runs that repo's
+`.github/workflows/deploy.yml` ("HouseBrand Backend" / "HouseBrand Frontend"), which deploys it
+on the server as described under "Deploying". Follow it in the Actions tab.
 
 ### 6. Clean up (after a few quiet days)
 
