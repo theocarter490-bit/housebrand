@@ -301,57 +301,124 @@ P=$(grep '^DB_PASSWORD=' $B/.env | cut -d= -f2- | tr -d "\"'")
 D=$(grep '^DB_DATABASE=' $B/.env | cut -d= -f2- | tr -d "\"'")
 Z=/root/hb-db-$(date +%F).sql.gz
 MYSQL_PWD="$P" mariadb-dump --single-transaction --no-tablespaces -u "$U" "$D" | gzip > $Z
+SV=$(MYSQL_PWD="$P" mariadb -u "$U" -NBe 'SELECT VERSION()')
 unset U P D
 cd $B
 zgrep -q 'Dump completed' $Z && docker compose exec -T -u www-data app php artisan migrate --force
 MP=$(docker compose exec -T -u www-data app php artisan migrate:status 2>&1 | grep -ci pending)
-echo "backup=$(du -h $Z | cut -f1) complete=$(zgrep -c 'Dump completed' $Z) pending-now=$MP"
+echo "db=$SV backup=$(du -h $Z | cut -f1) complete=$(zgrep -c 'Dump completed' $Z) pending=$MP"
 ```
 
-Expected: a backup of some MB, `complete=1` and `pending-now=0`. To restore it:
+Expected: a backup of some MB, `complete=1` and `pending=0`. To restore it:
 `gunzip -c <file> | MYSQL_PWD=... mariadb -u <user> <database>`.
+
+On 2026-12-11 the first migration failed with `Table 'product_clippers' already exists`: the
+table had been created outside the migrations, empty, without the unique `slug` index and without
+the columns of the two later migrations. Since it held no rows, it was dropped (only if still
+empty) and the three migrations recreated it:
+
+```bash
+export MYSQL_PWD="$P"   # with U, P, D read from .env as above
+N=$(mariadb -u "$U" "$D" -NBe "SELECT COUNT(*) FROM product_clippers")
+[ "$N" = "0" ] && mariadb -u "$U" "$D" -e "DROP TABLE product_clippers"
+docker compose exec -T -u www-data app php artisan migrate --force
+unset MYSQL_PWD
+```
+
+`deploy.sh` runs the migrations on every deploy and stops at the first failure, so the
+migrations must be clean before step 5.
 
 ### 4. Switch over
 
-1. Copy what changed on the old site since step 2 (uploads, translations, sessions). The S3 sync
-   only fetches files that are new in the bucket, so it takes seconds:
+One block does the whole switch:
 
-   ```bash
-   cd /var/www/house-brand
-   B=$(grep '^AWS_BUCKET=' .env | cut -d= -f2- | tr -d "\"'")
-   grep -E '^AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|DEFAULT_REGION)=' .env | tr -d "\"'" > /root/hb-aws.env
-   V=/var/www/house-brand/storage/app/public:/target
-   docker run --rm --env-file /root/hb-aws.env -v $V amazon/aws-cli s3 sync s3://$B/uploads /target/uploads --no-progress
-   rm /root/hb-aws.env
-   rsync -a --ignore-existing /var/www/house-brand/storage/app/ /var/www/html/housebrand/backend/storage/app/
-   rsync -a /var/www/house-brand/lang/ /var/www/html/housebrand/backend/lang/
-   rsync -a /var/www/house-brand/storage/framework/sessions/ /var/www/html/housebrand/backend/storage/framework/sessions/
-   chown -R 33:33 /var/www/html/housebrand/backend/storage /var/www/html/housebrand/backend/lang
-   ```
+- copies what changed on the old site since step 2: new S3 uploads, translations and sessions
+  (so logged-in admins stay logged in);
+- backs up the three Apache site files to `/root/hb-apache-backup/`;
+- points `hq-staging` at the backend container (8081) and `staging` at the frontend container
+  (3001);
+- reloads Apache only if `apachectl configtest` passes, and only then stops the old PM2 frontend
+  (`stop`, not `delete`, so going back stays easy);
+- checks both sites through this server's Apache (`--resolve`, so Cloudflare is not involved).
 
-2. Apache (back up the vhost files first, `cp file file.bak-$(date +%F)`):
-   - `hq-staging.housebrands.com`: replace the `DocumentRoot /var/www/house-brand/public` part with
-     ```apache
-     ProxyPreserveHost On
-     RequestHeader set X-Forwarded-Proto "https"
-     ProxyPass / http://127.0.0.1:8081/
-     ProxyPassReverse / http://127.0.0.1:8081/
-     ProxyTimeout 300
-     ```
-   - `staging.housebrands.com`: change `127.0.0.1:3000` to `127.0.0.1:3001`.
-   - `a2enmod headers proxy proxy_http && apachectl configtest && systemctl reload apache2`
+```bash
+B=/var/www/html/housebrand/backend
+O=/var/www/house-brand
+cd $B
+A=$(grep '^AWS_BUCKET=' .env | cut -d= -f2- | tr -d "\"'")
+K='^AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|DEFAULT_REGION)='
+grep -E "$K" .env | tr -d "\"'" > /root/hb-aws.env
+Q="s3 sync s3://$A/uploads /target/uploads --no-progress"
+V=$B/storage/app/public:/target
+NS=$(docker run --rm --env-file /root/hb-aws.env -v $V amazon/aws-cli $Q | wc -l)
+rm /root/hb-aws.env
+rsync -a --ignore-existing $O/storage/app/ $B/storage/app/
+rsync -a $O/lang/ $B/lang/
+rsync -a $O/storage/framework/sessions/ $B/storage/framework/sessions/
+chown -R 33:33 $B/storage $B/lang
+mkdir -p /root/hb-apache-backup
+H=$(readlink -f /etc/apache2/sites-enabled/hq-staging.housebrands.com-le-ssl.conf)
+S=$(readlink -f /etc/apache2/sites-enabled/staging.housebrands.com-le-ssl.conf)
+S80=$(readlink -f /etc/apache2/sites-enabled/staging.housebrands.com.conf)
+cp -p $H $S $S80 /root/hb-apache-backup/
+M='/DocumentRoot \/var\/www\/house-brand\/public/,/<\/FilesMatch>/d'
+grep -q '</FilesMatch>' $H && sed -i "$M" $H
+sed -i '/ServerName hq-staging/a\    ProxyTimeout 300' $H
+sed -i '/ServerName hq-staging/a\    ProxyPassReverse / http://127.0.0.1:8081/' $H
+sed -i '/ServerName hq-staging/a\    ProxyPass / http://127.0.0.1:8081/' $H
+sed -i '/ServerName hq-staging/a\    RequestHeader set X-Forwarded-Proto "https"' $H
+sed -i '/ServerName hq-staging/a\    ProxyPreserveHost On' $H
+sed -i 's#127\.0\.0\.1:3000/#127.0.0.1:3001/#g' $S $S80
+sed -i '/ProxyPreserveHost On/a\    RequestHeader set X-Forwarded-Proto "https"' $S
+a2enmod -q headers proxy proxy_http
+T=$(apachectl configtest 2>&1 | tail -n 1)
+[ "$T" = "Syntax OK" ] && systemctl reload apache2 && pm2 stop hbrand-frontend > /dev/null
+sleep 3
+hc() { curl -sk -o /dev/null -w '%{http_code}' "$@"; }
+R1='--resolve hq-staging.housebrands.com:443:127.0.0.1'
+R2='--resolve staging.housebrands.com:443:127.0.0.1'
+U=https://hq-staging.housebrands.com; F=https://staging.housebrands.com
+L1=$(hc $R1 $U/login); I1=$(hc $R1 $U/storage/uploads/products/342/6ac6b8d32b29a.webp)
+F1=$(hc $R2 $F/); F2=$(hc $R2 $F/product)
+C1=$(docker compose logs --since 30s app | grep -c 'GET /login')
+P1=$(ss -ltn | grep -c ':3000 ')
+echo "conf=$T login=$L1 img=$I1 home=$F1 product=$F2 hits=$C1 port3000=$P1 s3=$NS dir=${H%/*}"
+```
 
-3. Stop the old frontend: `pm2 delete hbrand-frontend && pm2 save` (if `pm2 ls` is then empty:
-   `systemctl disable --now pm2-root`).
+Expected: `conf=Syntax OK login=200 img=200 home=200 product=200`, `hits=1` (the login request
+reached the new container), `port3000=0` (PM2 is stopped, so the `200`s came from the
+containers) and `s3=` the number of new uploads copied (`0` is normal).
 
-4. Event reminders: the old setup never ran the scheduler (step 0 found no cron line or other
-   job), so none are sent today. To turn them on, add `COMPOSE_PROFILES=scheduler` to the backend
-   `.env`, then `cd /var/www/html/housebrand/backend && docker compose up -d`. They are real
-   emails to each event's owner and audience.
+In the `hq-staging` 443 file the block removes the PHP-FPM part (`DocumentRoot` through
+`</FilesMatch>`) and adds after `ServerName`:
 
-5. Check in a browser: staging home page, product images (URLs under
-   `hq-staging.housebrands.com/storage/...`), admin login, upload a test image (it must appear in
-   `storage/app/public/uploads`).
+```apache
+ProxyPreserveHost On
+RequestHeader set X-Forwarded-Proto "https"
+ProxyPass / http://127.0.0.1:8081/
+ProxyPassReverse / http://127.0.0.1:8081/
+ProxyTimeout 300
+```
+
+The `staging` files only change `127.0.0.1:3000` to `3001`, and the 443 one gets the same
+`RequestHeader` line. The port-80 files of both sites only redirect to HTTPS and stay as they are.
+
+**Going back** to the old site (the check line's `dir=` is the folder of the site files):
+
+```bash
+cp -p /root/hb-apache-backup/*.conf /etc/apache2/sites-available/
+systemctl reload apache2
+pm2 start hbrand-frontend
+```
+
+Event reminders: the old setup never ran the scheduler (step 0 found no cron line or other job),
+so none are sent today. To turn them on, add `COMPOSE_PROFILES=scheduler` to the backend `.env`,
+then `cd /var/www/html/housebrand/backend && docker compose up -d`. They are real emails to each
+event's owner and audience.
+
+Check in a browser: staging home page, product images (URLs under
+`hq-staging.housebrands.com/storage/...`), admin login, and upload a test image (it must appear
+in `storage/app/public/uploads`).
 
 ### 5. Turn on the automatic deploys
 
@@ -361,6 +428,13 @@ run `deploy.sh` in the new folders; follow them in the Actions tab or with
 
 ### 6. Clean up (after a few quiet days)
 
+- Remove the old PM2 process: `pm2 delete hbrand-frontend && pm2 save` (if `pm2 ls` is then
+  empty: `systemctl disable --now pm2-root`).
+- The `hq-staging` port-80 site file still names `/var/www/house-brand/public`. It only redirects
+  to HTTPS, but remove its `DocumentRoot`, `<Directory>` and `<FilesMatch>` lines before deleting
+  the old folder, or Apache warns about a missing folder.
+- PHP-FPM (`php8.3-fpm`) served only the old backend. If no other site uses it:
+  `systemctl disable --now php8.3-fpm`.
 - Remove `NEXT_PUBLIC_BUCKETHOSTNAME` from the frontend `.env` and redeploy the frontend.
 - Look for S3 links stored in the database (for example images inside blog posts):
   `mysqldump --no-create-info <db> | grep -c 'housebrandp.s3'`.
