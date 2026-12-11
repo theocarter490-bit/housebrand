@@ -33,7 +33,9 @@ jobs:
           username: ${{ secrets.PROD_REMOTE_USERNAME }}
           key: ${{ secrets.PROD_REMOTE_SSH_PRIVATE_KEY }}
           command_timeout: 50m
-          # Empty for "Run workflow": deploy.sh then takes the latest main.
+          # DEPLOY_SHA: the commit CI tested (empty for "Run workflow": deploy.sh then takes the
+          # latest main). The branch is passed too because the server's copy of deploy.sh may still
+          # be an older one that defaults to "production"; it updates itself when it runs.
           script: >-
-            DEPLOY_SHA=${{ github.event.workflow_run.head_sha }}
+            DEPLOY_BRANCH=main DEPLOY_SHA=${{ github.event.workflow_run.head_sha }}
             bash /var/www/html/housebrand/backend/deploy.sh
