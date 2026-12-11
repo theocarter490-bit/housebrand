@@ -422,9 +422,17 @@ in `storage/app/public/uploads`).
 
 ### 5. Turn on the automatic deploys
 
-Merge `main` into `production` in both repos. The "Deploy backend" / "Deploy frontend" workflows
-run `deploy.sh` in the new folders; follow them in the Actions tab or with
-`tail -f /var/log/housebrand/deploy-*.log`.
+Both workflows deploy on pushes to `production`. In December 2026 GitHub only had `main` in both
+repos, so create the branch from `main` (in each repo):
+
+```bash
+git push origin main:production
+```
+
+That push starts the first "Deploy backend" / "Deploy frontend" run: `deploy.sh` in the new
+folders rebuilds, migrates, swaps the containers (a few seconds of restart) and checks them.
+Follow it in the Actions tab or with `tail -f /var/log/housebrand/deploy-*.log`. From then on,
+merging into `production` deploys; `main` only runs CI.
 
 ### 6. Clean up (after a few quiet days)
 
