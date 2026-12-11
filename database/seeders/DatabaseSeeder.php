@@ -12,7 +12,6 @@ use Database\Seeders\UserSeeder;
 use App\Models\BackgroundSetting;
 use Database\Seeders\LanguageSeeder;
 use Illuminate\Support\Facades\Cache;
-use Database\Seeders\FileSystemSeeder;
 use Database\Seeders\PermissionSeeder;
 use Database\Seeders\CountryIconSeeder;
 
@@ -54,7 +53,6 @@ class DatabaseSeeder extends Seeder
             GlobalSettingSeeder::class,
             // DesignerContactSeeder::class,
             PaymentMethodSeeder::class,
-            FileSystemSeeder::class,
             ExpenseTypeSeeder::class,
             // ExpenseSeeder::class,
             NoticeTypeSeeder::class,

@@ -54,23 +54,14 @@ trait FileUploadTrait
     {
         $filePath = "";
         $rootDir = 'uploads/';
-        $fileSystem = globalSetting('file_system')->value;
         if ($file) {
             if (str_starts_with($file->getMimeType(), 'image/') && $file->getExtension() != 'gif' && $type != 'default') {
                 $processedImage = Image::read($file)->scale(height: $height)->toWebp(82);
                 $fileName = $rootDir . $folder . '/' . uniqid() . '.webp';
-                if ($fileSystem == 1) {
-                    Storage::disk('s3')->put($fileName, (string) $processedImage);
-                } else {
-                    Storage::put($fileName, (string) $processedImage);
-                }
+                Storage::put($fileName, (string) $processedImage);
             } else {
                 $fileName = $rootDir . $folder . '/' . uniqid() . '.' . $file->getClientOriginalExtension();
-                if ($fileSystem == 1) {
-                    Storage::disk('s3')->putFileAs($file, $fileName);
-                } else {
-                    Storage::putFileAs($file, $fileName);
-                }
+                Storage::putFileAs($file, $fileName);
             }
 
             $filePath = $fileName;
@@ -83,9 +74,9 @@ trait FileUploadTrait
 
     private function copyExistingFile($originalPath, $newFolder, $height = 800)
     {
-        $fileSystem = globalSetting('file_system')->value; // 1 = S3, else local
         $rootDir = 'uploads/';
-        $disk = $fileSystem == 1 ? Storage::disk('s3') : Storage::disk('local');
+        // Same disk uploadFile() writes to and getFilePath() reads from.
+        $disk = Storage::disk();
 
         if (!$disk->exists($originalPath)) {
             return null;

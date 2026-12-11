@@ -12,7 +12,7 @@ class GlobalSettingSeeder extends Seeder
      */
     public function run(): void
     {
-        $types = ['category', 'product_filter','payment_method','file_system'];
+        $types = ['category', 'product_filter','payment_method'];
 
         $setting = [
             'category' => [
@@ -48,13 +48,6 @@ class GlobalSettingSeeder extends Seeder
                     '1' => 'enable',
                 ],
             ],
-            'file_system' => [
-                'file_system' => '0',
-                'options' => [
-                    '0' => 'Local',
-                    '1' => 'AWS S3',
-                ],
-            ]
         ];
 
         foreach ($types as $type) {

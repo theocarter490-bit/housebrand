@@ -109,30 +109,6 @@ if (!function_exists('activeLanguages')) {
     }
 }
 
-// if (!function_exists('getFilePath')) {
-//     function getFilePath($path)
-//     {
-//         if ($path && Storage::exists($path)) {
-//             return asset('storage/' . $path);
-//         }
-//         return asset('/assets/img/placeholder/placeholder.png');
-//     }
-// }
-
-if (!function_exists('isS3FileSystem')) {
-    function isS3FileSystem()
-    {
-        static $isS3 = null;
-
-        if ($isS3 === null) {
-            $setting = globalSetting('file_system');
-            $isS3 = $setting && $setting->value == 1 && !empty(config('filesystems.disks.s3.bucket'));
-        }
-
-        return $isS3;
-    }
-}
-
 if (!function_exists('getFilePath')) {
     function getFilePath($path)
     {
@@ -143,15 +119,15 @@ if (!function_exists('getFilePath')) {
         }
 
         try {
-            // Check if file exists in local storage
-            if (Storage::exists($path)) {
-                return asset('storage/' . $path);
+            // FILESYSTEM_DISK in .env picks the storage: "public" (local) or "s3".
+            if (config('filesystems.disks.' . config('filesystems.default') . '.driver') === 's3') {
+                // S3 objects are public, so build the URL directly. No exists() call:
+                // it needs valid credentials and costs one AWS request per image.
+                return Storage::url($path);
             }
 
-            // S3 objects are public, so build the URL directly. No exists() call:
-            // it needs valid credentials and costs one AWS request per image.
-            if (isS3FileSystem()) {
-                return Storage::disk('s3')->url($path);
+            if (Storage::exists($path)) {
+                return asset('storage/' . $path);
             }
         } catch (Exception $e) {
             Log::error('Error in getFilePath: ' . $e->getMessage());

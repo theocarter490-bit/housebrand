@@ -48,7 +48,6 @@ use App\Http\Controllers\APISettingController;
 use App\Http\Controllers\BulkExportController;
 use App\Http\Controllers\BulkImportController;
 use App\Http\Controllers\ColorThemeController;
-use App\Http\Controllers\FileSystemController;
 use App\Http\Controllers\NoticeTypeController;
 use App\Http\Controllers\OrderClaimController;
 use App\Http\Controllers\ProductSeoController;
@@ -974,11 +973,6 @@ Route::middleware(['auth', 'checkSubscription'])->group(function () {
             Route::get('/edit/{id}', [PaymentMethodController::class, 'edit'])->name('edit')->middleware('checkPermission:payment_method_update');
             Route::post("/update", [PaymentMethodController::class, 'update'])->name('update')->middleware('checkPermission:payment_method_update');
             Route::post("/verify-password", [PaymentMethodController::class, 'verifyPassword'])->name('verifyPassword');
-        });
-
-        Route::prefix('file-system')->name('file-system.')->group(function () {
-            Route::get('/', [FileSystemController::class, 'index'])->name('index')->middleware('checkPermission:file_system_read');
-            Route::post('/credentials/store', [FileSystemController::class, 'storeCredentials'])->name('storeCredentials')->middleware('checkPermission:file_system_update');
         });
 
         Route::prefix('/global-setting')->name('global-setting.')->group(function () {

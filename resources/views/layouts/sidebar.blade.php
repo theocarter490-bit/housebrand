@@ -971,15 +971,6 @@
                         </li>
                     @endif
 
-                    @if (Auth::user()->role_id == 1)
-                        <li class="menu-item {{ activeMenu('setting.file-system') }}">
-                            <a href="{{ route('setting.file-system.index') }}" class="menu-link">
-                                <div data-i18n="{{ _trans('keyword.File') }} {{ _trans('keyword.System') }}">
-                                    {{ _trans('keyword.File') }} {{ _trans('keyword.System') }}</div>
-                            </a>
-                        </li>
-                    @endif
-
                     @if (hasPermission('shop_settings_read'))
                         <li class="menu-item {{ activeMenu('setting.shop-setting') }}">
                             <a href="{{ route('setting.shop-setting.index') }}" class="menu-link">

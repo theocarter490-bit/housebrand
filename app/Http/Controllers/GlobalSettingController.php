@@ -9,7 +9,8 @@ class GlobalSettingController extends Controller
 {
     public function index()
     {
-        $settings = GlobalSetting::all();
+        // file_system (Local / AWS S3) is obsolete: FILESYSTEM_DISK in .env picks the storage now.
+        $settings = GlobalSetting::where('type', '!=', 'file_system')->get();
         return view('setting.global-setting', compact('settings'));
     }
 
