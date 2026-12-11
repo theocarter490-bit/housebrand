@@ -20,7 +20,8 @@ jobs:
         with:
           host: ${{ secrets.PROD_REMOTE_HOST }}
           username: ${{ secrets.PROD_REMOTE_USERNAME }}
-          key: ${{ secrets.PROD_REMOTE_SSH_PRIVATE_KEY }}
+          password: ${{ secrets.PROD_REMOTE_PASSWORD }}
+          port: ${{ secrets.PROD_REMOTE_PORT || 22 }}
           command_timeout: 30m
           script: |
             set -e

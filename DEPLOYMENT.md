@@ -29,7 +29,8 @@ changes nothing: a deploy rebuilds the image.
 
 **Automatic:** every push (or merge) to `main` deploys. GitHub Actions runs "HouseBrand Backend"
 (`.github/workflows/deploy.yml`), which connects over SSH with the `PROD_REMOTE_HOST`,
-`PROD_REMOTE_USERNAME` and `PROD_REMOTE_SSH_PRIVATE_KEY` secrets and, in the backend folder:
+`PROD_REMOTE_USERNAME` and `PROD_REMOTE_PASSWORD` secrets (password login; add
+`PROD_REMOTE_PORT` if SSH is not on port 22) and, in the backend folder:
 pulls `main`, builds the image (the site keeps running on the old one), runs the migrations,
 switches to the new container, clears Laravel's caches, regenerates the sitemap, checks that
 `/login` answers and removes old images. The output is in the Actions tab.
