@@ -95,7 +95,7 @@ Run artisan as `-u www-data`: files created as root in `storage/` break the site
 | `APP_TIMEZONE` | e.g. `UTC` | must be set: the event reminder job, which the scheduler runs every minute, fails without it |
 | `FILESYSTEM_DISK` | `public` | uploads stay on the server in `storage/app/public`; `s3` stores them in the `AWS_BUCKET` bucket instead |
 | `HB_BACKEND_PORT` | `8081` (default) | port on 127.0.0.1 that Apache proxies to |
-| `COMPOSE_PROFILES` | empty, `scheduler`, `queue`, or `scheduler,queue` | `scheduler` runs the scheduled jobs, today only the event reminders: real emails to each event's owner and audience. `queue` is only needed if `QUEUE_CONNECTION` is not `sync`. |
+| `COMPOSE_PROFILES` | empty, `scheduler`, `queue`, or `scheduler,queue` | `scheduler` runs the scheduled jobs, today only the event reminders: real emails to each event's owner and audience. `queue` is only needed if `QUEUE_CONNECTION` is not `sync`. Taking a profile out again does not stop its running container: `docker compose rm -sf scheduler` (or `queue`). |
 
 **MariaDB restarts.** The containers keep seeing the socket as long as the host does not delete
 and recreate `/run/mysqld`. Check once with `systemctl cat mariadb | grep -i RuntimeDirectory`.
