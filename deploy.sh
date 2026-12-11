@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# Deploys the HouseBrand backend on the server. GitHub Actions runs it on every push to the
-# "production" branch. To run it by hand (in the background, then follow the log):
+# Deploys the HouseBrand backend on the server. GitHub Actions runs it for every push to "main"
+# (the production branch) once CI has passed. To run it by hand (in the background, then follow
+# the log):
 #   nohup bash /var/www/html/housebrand/backend/deploy.sh >/dev/null 2>&1 &
 #   tail -f /var/log/housebrand/deploy-backend.log
 #
 # Steps: update the code, build the new image (the site keeps running on the old one), run the
 # database migrations, swap the containers, check that /login answers. If the check fails it goes
 # back to the previous image (migrations are not undone).
-# Options: --no-pull (deploy the code as it is now), DEPLOY_BRANCH=<branch> (default: production),
-#          HB_PULL_BASE_IMAGES=1 (also refresh the PHP/Node base images, e.g. for security updates).
+# Options: --no-pull (deploy the code as it is now), DEPLOY_BRANCH=<branch> (default: main),
+#          DEPLOY_SHA=<commit> (deploy that commit of the branch; GitHub Actions passes the one
+#          CI tested), HB_PULL_BASE_IMAGES=1 (also refresh the PHP/Node base images, e.g. for
+#          security updates).
 set -Eeuo pipefail
 
 SCRIPT="$(readlink -f "$0")"
 APP_DIR="$(dirname "$SCRIPT")"
-BRANCH="${DEPLOY_BRANCH:-production}"
+BRANCH="${DEPLOY_BRANCH:-main}"
 IMAGE="housebrand-backend"
 LOG_DIR="/var/log/housebrand"
 LOG_FILE="$LOG_DIR/deploy-backend.log"
@@ -32,9 +35,13 @@ main() {
     fi
 
     if [[ "${1:-}" != "--no-pull" ]]; then
-        log "Updating the code to origin/$BRANCH"
+        log "Updating the code to ${DEPLOY_SHA:-origin/$BRANCH}"
         git fetch --prune origin "$BRANCH"
-        git reset --hard "origin/$BRANCH"
+        if [[ -n "${DEPLOY_SHA:-}" ]] && ! git merge-base --is-ancestor "$DEPLOY_SHA" "origin/$BRANCH"; then
+            echo "ERROR: commit $DEPLOY_SHA is not on origin/$BRANCH; nothing was deployed."
+            return 1
+        fi
+        git reset --hard "${DEPLOY_SHA:-origin/$BRANCH}"
         # Continue with the version of this script that was just pulled.
         exec bash "$SCRIPT" --no-pull
     fi

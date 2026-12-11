@@ -16,7 +16,7 @@ MariaDB stays on the host; the containers use its socket (/run/mysqld, mounted r
 
 | Path | What |
 | --- | --- |
-| `/var/www/html/housebrand/backend` | git checkout of this repo (branch `production`) |
+| `/var/www/html/housebrand/backend` | git checkout of this repo (branch `main`) |
 | `…/backend/.env` | Laravel settings. Not in git. Also read by `docker compose` (`HB_BACKEND_PORT`, `COMPOSE_PROFILES`, `REDIS_PASSWORD`) and lent to the image build (`MIX_*` values). |
 | `…/backend/storage/` | uploads (`storage/app/public/uploads`, served at `/storage`), logs, sessions, the GA4 key (`storage/app/analytics`) |
 | `…/backend/lang/` | translations; the admin edits them, so they live outside the image |
@@ -28,13 +28,15 @@ changes nothing: a deploy rebuilds the image.
 
 ## Deploying
 
-**Automatic:** push (or merge) to `production`. GitHub Actions ("Deploy backend") connects with the
-existing `PROD_REMOTE_HOST`, `PROD_REMOTE_USERNAME` and `PROD_REMOTE_SSH_PRIVATE_KEY` secrets and
-runs `deploy.sh` on the server. The run log is in the Actions tab and in
-`/var/log/housebrand/deploy-backend.log`.
+**Automatic:** push (or merge) to `main`, which is the production branch. "CI backend" runs
+first; when it passes, "Deploy backend" connects with the `PROD_REMOTE_HOST`,
+`PROD_REMOTE_USERNAME` and `PROD_REMOTE_SSH_PRIVATE_KEY` secrets and runs `deploy.sh` on the
+server for exactly the commit CI tested. If CI fails, nothing is deployed. The run log is in the
+Actions tab and in `/var/log/housebrand/deploy-backend.log`. "Run workflow" on "Deploy backend"
+deploys the latest `main` without waiting for CI.
 
 `deploy.sh`:
-1. resets the checkout to `origin/production`;
+1. resets the checkout to the commit CI tested (when run by hand: the latest `origin/main`);
 2. builds the new image (the site keeps running on the old one);
 3. runs `php artisan migrate --force` with the new image (if it fails, nothing is switched);
 4. swaps the containers and runs `php artisan optimize:clear`;
@@ -49,8 +51,9 @@ nohup bash /var/www/html/housebrand/backend/deploy.sh >/dev/null 2>&1 &
 tail -f /var/log/housebrand/deploy-backend.log
 ```
 
-Options: `--no-pull` deploys the checkout as it is; `DEPLOY_BRANCH=main` deploys another branch;
-`HB_PULL_BASE_IMAGES=1` also refreshes the PHP/Node base images (security updates).
+Options: `--no-pull` deploys the checkout as it is; `DEPLOY_BRANCH=<branch>` deploys another
+branch and `DEPLOY_SHA=<commit>` a given commit of it; `HB_PULL_BASE_IMAGES=1` also refreshes the
+PHP/Node base images (security updates).
 
 **Rollback** to the image that ran before the last deploy:
 
@@ -60,12 +63,13 @@ docker image tag housebrand-backend:previous housebrand-backend:latest
 docker compose up -d --no-build
 ```
 
-For anything older, revert the commit on `production` and let the deploy run.
+For anything older, revert the commit on `main` and let the deploy run.
 
 ## CI
 
 `.github/workflows/ci.yml` runs on pull requests and pushes to `main`: it builds the image the
 same way the server does, checks every PHP file for syntax errors and makes sure Laravel boots.
+A successful run for a push to `main` starts the deploy (`production.yml`).
 
 ## Everyday commands
 
@@ -235,7 +239,7 @@ echo "commits=$C fetch=$R fe-env=$(test -f $F/.env && echo ok) | $V | old-edits:
 ```
 
 Check in that line: `commits=` shows the current `main` of both repos; `fetch=` is
-`+refs/heads/*:refs/remotes/origin/*` for both (`deploy.sh` needs `origin/production`); the
+`+refs/heads/*:refs/remotes/origin/*` for both (`deploy.sh` fetches `origin/main`); the
 `.env` values are as above; `old-edits` lists code changed on the server without a commit, which
 the new images would not have (only `storage/logs/laravel.log` on 2026-12-11, which is harmless).
 
@@ -422,17 +426,12 @@ in `storage/app/public/uploads`).
 
 ### 5. Turn on the automatic deploys
 
-Both workflows deploy on pushes to `production`. In December 2026 GitHub only had `main` in both
-repos, so create the branch from `main` (in each repo):
-
-```bash
-git push origin main:production
-```
-
-That push starts the first "Deploy backend" / "Deploy frontend" run: `deploy.sh` in the new
-folders rebuilds, migrates, swaps the containers (a few seconds of restart) and checks them.
-Follow it in the Actions tab or with `tail -f /var/log/housebrand/deploy-*.log`. From then on,
-merging into `production` deploys; `main` only runs CI.
+`main` is the production branch (decided on 2026-12-11; the old workflows used a `production`
+branch, which no longer existed on GitHub). Once the workflows that deploy after CI are on `main`,
+every push to `main` deploys: "CI backend" / "CI frontend", then "Deploy backend" / "Deploy
+frontend" run `deploy.sh` in the new folders, which rebuilds, migrates, swaps the containers
+(a few seconds of restart, none if the image did not change) and checks them. Follow it in the
+Actions tab or with `tail -f /var/log/housebrand/deploy-*.log`.
 
 ### 6. Clean up (after a few quiet days)
 

@@ -1,11 +1,14 @@
 name: Deploy backend
 
-# Every push to "production" deploys to the server: deploy.sh pulls the branch, builds the Docker
-# image on the server and swaps the containers (see DEPLOYMENT.md). It can also be started by hand
-# from the Actions tab ("Run workflow").
+# main is the production branch. Every push to main first runs "CI backend" (ci.yml); when that
+# passes, this workflow runs deploy.sh on the server for exactly the commit CI tested: it pulls
+# that commit, builds the Docker image on the server and swaps the container(s) (see
+# DEPLOYMENT.md). "Run workflow" in the Actions tab deploys the latest main without waiting for CI.
 on:
-  push:
-    branches: [production]
+  workflow_run:
+    workflows: ["CI backend"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -15,6 +18,11 @@ concurrency:
 jobs:
   deploy:
     name: Deploy to the server
+    # Only after a successful CI run for a push (CI also runs for pull requests and by hand).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -25,4 +33,7 @@ jobs:
           username: ${{ secrets.PROD_REMOTE_USERNAME }}
           key: ${{ secrets.PROD_REMOTE_SSH_PRIVATE_KEY }}
           command_timeout: 50m
-          script: DEPLOY_BRANCH=production bash /var/www/html/housebrand/backend/deploy.sh
+          # Empty for "Run workflow": deploy.sh then takes the latest main.
+          script: >-
+            DEPLOY_SHA=${{ github.event.workflow_run.head_sha }}
+            bash /var/www/html/housebrand/backend/deploy.sh

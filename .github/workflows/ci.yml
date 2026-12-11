@@ -1,7 +1,8 @@
 name: CI backend
 
 # Builds the Docker image the same way the server does (composer install --no-dev, admin assets),
-# checks every PHP file for syntax errors and makes sure Laravel boots.
+# checks every PHP file for syntax errors and makes sure Laravel boots. A successful run for a
+# push to main starts "Deploy backend" (production.yml).
 on:
   pull_request:
   push:
