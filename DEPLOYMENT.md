@@ -199,90 +199,117 @@ step 4 copies them.
 
 ### 2. Prepare the new folders
 
-The Docker files must be on GitHub first: push this work to `main` (that does not deploy).
+The Docker files must be on GitHub first: push this work to `main` (that does not deploy). The
+commands use absolute paths, so nothing can edit the old folder by mistake, and end with one
+line to check.
 
 ```bash
+B=/var/www/html/housebrand/backend
+F=/var/www/html/housebrand/frontend
 mkdir -p /var/www/html/housebrand /var/log/housebrand
-rsync -a --exclude node_modules --exclude vendor /var/www/house-brand/ /var/www/html/housebrand/backend/
-rsync -a --exclude node_modules --exclude .next  /var/www/housebrand-frontend/ /var/www/html/housebrand/frontend/
-
-# Code owned by root (git refuses folders owned by another user); what the web server writes by www-data (uid 33).
+rsync -a --exclude node_modules --exclude vendor /var/www/house-brand/ $B/
+rsync -a --exclude node_modules --exclude .next /var/www/housebrand-frontend/ $F/
+# Code belongs to root (git refuses other owners); what the app writes to www-data (uid 33).
 chown -R root:root /var/www/html/housebrand
-chown -R 33:33 /var/www/html/housebrand/backend/storage /var/www/html/housebrand/backend/lang /var/www/html/housebrand/backend/.env
-
-cd /var/www/html/housebrand/backend  && git fetch origin main && git reset --hard origin/main
-cd /var/www/html/housebrand/frontend && git fetch origin main && git reset --hard origin/main
+chown -R 33:33 $B/storage $B/lang $B/.env
+# FETCH_HEAD works even in a clone that tracks a single branch.
+git -C $B fetch -q origin main && git -C $B reset -q --hard FETCH_HEAD
+git -C $F fetch -q origin main && git -C $F reset -q --hard FETCH_HEAD
+# Backend .env for Docker (the old folder keeps its own .env).
+E=$B/.env
+cp -p $E $B/.env.before-docker
+sed -i -e '$a\' $E
+sed -i -E 's/^REDIS_HOST=.*/REDIS_HOST=redis/; s/^DB_HOST=.*/DB_HOST=localhost/' $E
+sed -i '/^DB_SOCKET=/d' $E; echo 'DB_SOCKET=/run/mysqld/mysqld.sock' >> $E
+sed -i '/^FILESYSTEM_DISK=/d' $E; echo 'FILESYSTEM_DISK=public' >> $E
+grep -q '^APP_TIMEZONE=' $E || echo 'APP_TIMEZONE=UTC' >> $E
+# The frontend reads a single .env (PM2 used .env.production).
+[ -f $F/.env ] || cp -p $F/.env.production $F/.env
+K='^(DB_HOST|DB_SOCKET|REDIS_HOST|FILESYSTEM_DISK|APP_TIMEZONE|CACHE_DRIVER)='
+V=$(grep -E "$K" $E | paste -sd' ')
+C=$(git -C $B log -1 --format=%h)/$(git -C $F log -1 --format=%h)
+R=$(git -C $B config remote.origin.fetch)/$(git -C $F config remote.origin.fetch)
+O1=$(git -c safe.directory='*' -C /var/www/house-brand diff --name-only | paste -sd' ')
+O2=$(git -c safe.directory='*' -C /var/www/housebrand-frontend diff --name-only | paste -sd' ')
+echo "commits=$C fetch=$R fe-env=$(test -f $F/.env && echo ok) | $V | old-edits: $O1 / $O2"
 ```
 
-Backend `.env` for Docker (the old folder keeps its own `.env`):
-
-```bash
-cd /var/www/html/housebrand/backend
-cp -p .env .env.before-docker
-sed -i -e '$a\' .env      # make sure the last line ends with a newline before appending
-sed -i -E 's/^REDIS_HOST=.*/REDIS_HOST=redis/; s/^DB_HOST=.*/DB_HOST=localhost/' .env
-sed -i '/^DB_SOCKET=/d' .env; echo 'DB_SOCKET=/run/mysqld/mysqld.sock' >> .env
-sed -i '/^FILESYSTEM_DISK=/d' .env; echo 'FILESYSTEM_DISK=public' >> .env
-grep -q '^APP_TIMEZONE=' .env || echo 'APP_TIMEZONE=UTC' >> .env    # UTC is the app's default
-grep -E '^(DB_HOST|DB_SOCKET|REDIS_HOST|FILESYSTEM_DISK|APP_TIMEZONE|CACHE_DRIVER)=' .env
-```
+Check in that line: `commits=` shows the current `main` of both repos; `fetch=` is
+`+refs/heads/*:refs/remotes/origin/*` for both (`deploy.sh` needs `origin/production`); the
+`.env` values are as above; `old-edits` lists code changed on the server without a commit, which
+the new images would not have (only `storage/logs/laravel.log` on 2026-12-11, which is harmless).
 
 Any other key that points at `127.0.0.1` or `localhost` (step 0 lists them) must become
 `host.docker.internal`, except `DB_HOST`, which the socket makes irrelevant, and
 `MEMCACHED_HOST`, which is unused with `CACHE_DRIVER=redis`.
 
-The frontend reads a single `.env` (it was `.env.production` under PM2; merge `.env.local` into it
-if that exists too):
+### 3. Build and start the new containers on the spare ports (background build)
+
+The old site keeps serving everything during this step. Both images build one after the other in
+one background job, 15–20 minutes the first time (the frontend's `npm install` is the slow part):
 
 ```bash
-cd /var/www/html/housebrand/frontend
-[ -f .env ] || cp -p .env.production .env
+B=/var/www/html/housebrand/backend
+F=/var/www/html/housebrand/frontend
+L=/var/log/housebrand/first-build.log
+S="cd $B && docker compose build && cd $F && docker compose build && echo BUILD-OK"
+nohup sh -c "$S" > $L 2>&1 &
+tail -f $L
 ```
 
-### 3. Build and start the new containers on the spare ports (background builds)
+Press Ctrl+C once the log ends with `BUILD-OK` (that only stops following the log). If the
+frontend fails with `Cannot read properties of null (reading '1')`, next/font got an odd answer
+from Google Fonts: build it again with `cd $F && docker compose build`.
 
-The old site keeps serving everything during this step.
+Start the containers and check them (the scheduler stays off unless `COMPOSE_PROFILES` turns it
+on):
 
 ```bash
-cd /var/www/html/housebrand/backend
-nohup sh -c 'docker compose build && echo BUILD-OK' > /var/log/housebrand/first-build-backend.log 2>&1 &
-tail -f /var/log/housebrand/first-build-backend.log        # ends with BUILD-OK (5–10 min)
-
-cd /var/www/html/housebrand/frontend
-nohup sh -c 'docker compose build && echo BUILD-OK' > /var/log/housebrand/first-build-frontend.log 2>&1 &
-tail -f /var/log/housebrand/first-build-frontend.log       # ends with BUILD-OK (5–10 min)
+B=/var/www/html/housebrand/backend
+F=/var/www/html/housebrand/frontend
+cd $B && docker compose up -d --wait app redis
+cd $F && docker compose up -d --wait
+hc() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+H1='Host: hq-staging.housebrands.com'
+I2=/storage/uploads/products/342/6ac6b8d32b29a.webp
+A=$(hc -H "$H1" -H 'X-Forwarded-Proto: https' http://127.0.0.1:8081/login)
+M=$(hc -H "$H1" http://127.0.0.1:8081$I2)
+W=$(hc -H 'Host: 127.0.0.1:3000' http://127.0.0.1:3001/product)
+cd $F; N=$(docker compose logs --tail=50 web | grep -c 'API Fetch Error')
+cd $B; MO=$(docker compose exec -T -u www-data app php artisan migrate:status 2>&1)
+MP=$(echo "$MO" | grep -ci pending)
+ME=$(echo "$MO" | grep -m1 -iE 'SQLSTATE|error' | cut -c1-150)
+PS=$(docker compose ps --format '{{.Service}}={{.Status}}' | paste -sd' ')
+echo "login=$A image=$M frontend=$W api-errors=$N pending=$MP $PS err=$ME"
 ```
 
-Start them (the scheduler stays off unless `COMPOSE_PROFILES` turns it on):
-
-```bash
-cd /var/www/html/housebrand/backend  && docker compose up -d app redis && docker compose ps
-cd /var/www/html/housebrand/frontend && docker compose up -d && docker compose ps
-
-curl -s -o /dev/null -w 'backend  %{http_code}\n' -H 'Host: hq-staging.housebrands.com' -H 'X-Forwarded-Proto: https' http://127.0.0.1:8081/login
-curl -s -o /dev/null -w 'image    %{http_code}\n' -H 'Host: hq-staging.housebrands.com' http://127.0.0.1:8081/storage/uploads/products/342/6ac6b8d32b29a.webp
-curl -s -o /dev/null -w 'frontend %{http_code}\n' -H 'Host: 127.0.0.1:3000' http://127.0.0.1:3001/product
-cd /var/www/html/housebrand/frontend && docker compose logs --tail=50 web | grep -c 'API Fetch Error'   # 0
-```
-
-All three should print 200, and the last line 0. If not: `docker compose logs --tail=80 app` (or `web`) and
+Expected: `login=200 image=200 frontend=200 api-errors=0`, `pending=` the number of migrations
+not run yet, `app` and `redis` up, and nothing after `err=` (`migrate:status` going through the
+socket proves the database login). If not: `docker compose logs --tail=80 app` (or `web`) and
 `tail -n 50 storage/logs/laravel.log`. (Frontend pages load their data from the site's own
 `/api/bff` address, taken from the request's host. Apache sends the visitor's host;
 `Host: 127.0.0.1:3000` makes the container call itself, since it listens on 3000 inside.)
 
 Back up the database, then run the migrations the old deploys never ran (they called
 `php artisan migrate` without `--force`, which Laravel refuses in production). The old site runs
-the same code and needs them too:
+the same code and needs them too. The migrations only run if the backup is complete:
 
 ```bash
-cd /var/www/html/housebrand/backend
-U=$(grep '^DB_USERNAME=' .env | cut -d= -f2- | tr -d "\"'")
-P=$(grep '^DB_PASSWORD=' .env | cut -d= -f2- | tr -d "\"'")
-D=$(grep '^DB_DATABASE=' .env | cut -d= -f2- | tr -d "\"'")
-MYSQL_PWD="$P" mysqldump --single-transaction --no-tablespaces -u "$U" "$D" | gzip > /root/hb-db-$(date +%F).sql.gz
-unset U P D; ls -lh /root/hb-db-*.sql.gz
-docker compose run --rm -T --no-deps -u www-data app php artisan migrate --force
+B=/var/www/html/housebrand/backend
+U=$(grep '^DB_USERNAME=' $B/.env | cut -d= -f2- | tr -d "\"'")
+P=$(grep '^DB_PASSWORD=' $B/.env | cut -d= -f2- | tr -d "\"'")
+D=$(grep '^DB_DATABASE=' $B/.env | cut -d= -f2- | tr -d "\"'")
+Z=/root/hb-db-$(date +%F).sql.gz
+MYSQL_PWD="$P" mariadb-dump --single-transaction --no-tablespaces -u "$U" "$D" | gzip > $Z
+unset U P D
+cd $B
+zgrep -q 'Dump completed' $Z && docker compose exec -T -u www-data app php artisan migrate --force
+MP=$(docker compose exec -T -u www-data app php artisan migrate:status 2>&1 | grep -ci pending)
+echo "backup=$(du -h $Z | cut -f1) complete=$(zgrep -c 'Dump completed' $Z) pending-now=$MP"
 ```
+
+Expected: a backup of some MB, `complete=1` and `pending-now=0`. To restore it:
+`gunzip -c <file> | MYSQL_PWD=... mariadb -u <user> <database>`.
 
 ### 4. Switch over
 
