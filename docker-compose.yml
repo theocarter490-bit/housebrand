@@ -2,8 +2,9 @@
 # The code and the built admin assets are inside the image. What changes on the server stays in
 # this folder: .env, storage/ (uploads, logs, sessions) and lang/ (translations edited in the admin).
 #
-# docker compose also reads .env for the ${...} values below, e.g. HB_BACKEND_PORT=8081 or
-# COMPOSE_PROFILES=queue (starts the queue worker; only needed if QUEUE_CONNECTION is not "sync").
+# docker compose also reads .env for the ${...} values below, e.g. HB_BACKEND_PORT=8081, and for
+# COMPOSE_PROFILES, which turns on the optional services: "scheduler" (emails event reminders) and
+# "queue" (queue worker, only needed if QUEUE_CONNECTION is not "sync"), e.g. COMPOSE_PROFILES=scheduler.
 
 name: housebrand-backend
 
@@ -17,13 +18,17 @@ x-laravel: &laravel
   image: housebrand-backend:latest
   restart: unless-stopped
   extra_hosts:
-    # Reach MariaDB and other services on the host: DB_HOST=host.docker.internal in .env.
+    # Services on the host are reachable as host.docker.internal (172.17.0.1).
     - "host.docker.internal:host-gateway"
   volumes:
     # Writable on purpose: the admin "General settings" page saves APP_TIMEZONE into .env.
     - ./.env:/var/www/html/.env
     - ./storage:/var/www/html/storage
     - ./lang:/var/www/html/lang
+    # MariaDB's socket folder on the host. With DB_HOST=localhost and
+    # DB_SOCKET=/run/mysqld/mysqld.sock in .env, the app logs in as the same local database user
+    # as without Docker, so the database needs no extra grants.
+    - /run/mysqld:/run/mysqld:ro
   logging: *logging
 
 services:
@@ -46,12 +51,15 @@ services:
       start_period: 20s
 
   # Runs Laravel's scheduler (app:event-notify-schedule every minute) instead of a host cron entry.
+  # Optional scheduler: enable with COMPOSE_PROFILES=scheduler in .env. Its only job
+  # (app:event-notify-schedule, every minute) emails reminders for events that start soon.
   scheduler:
     <<: *laravel
     command: ["php", "artisan", "schedule:work"]
     user: www-data
     init: true
     pull_policy: never
+    profiles: ["scheduler"]
     depends_on:
       - app
 

@@ -7,9 +7,9 @@ server. The host's Apache still terminates HTTPS for Cloudflare and proxies to t
 visitor ─ Cloudflare ─ Apache on the host (80/443)
                          ├─ staging.housebrands.com    → 127.0.0.1:3001  frontend container (Next.js)
                          └─ hq-staging.housebrands.com → 127.0.0.1:8081  backend "app" container
-backend project (docker-compose.yml): app (Apache + PHP 8.3), scheduler (schedule:work), redis (cache),
-                                      queue (optional worker)
-MariaDB stays on the host; containers reach it as host.docker.internal (= 172.17.0.1).
+backend project (docker-compose.yml): app (Apache + PHP 8.3), redis (cache); optional, turned on
+                                      with COMPOSE_PROFILES: scheduler (event reminders), queue (worker)
+MariaDB stays on the host; the containers use its socket (/run/mysqld, mounted read-only).
 ```
 
 ## Server layout
@@ -76,10 +76,10 @@ Run them in `/var/www/html/housebrand/backend`.
 | Status | `docker compose ps` |
 | Web server log | `docker compose logs -f --tail=100 app` |
 | Laravel log | `tail -f storage/logs/laravel.log` |
-| Scheduler log | `docker compose logs -f --tail=50 scheduler` |
+| Scheduler log (when turned on) | `docker compose logs -f --tail=50 scheduler` |
 | Artisan | `docker compose exec -u www-data app php artisan <command>` |
 | Shell in the container | `docker compose exec -u www-data app bash` |
-| After editing `.env` | `docker compose up -d --force-recreate app scheduler` (`MIX_*` changes need a deploy) |
+| After editing `.env` | `docker compose up -d --force-recreate` (`MIX_*` changes need a deploy) |
 | Restart everything | `docker compose restart` |
 
 Run artisan as `-u www-data`: files created as root in `storage/` break the site.
@@ -88,13 +88,26 @@ Run artisan as `-u www-data`: files created as root in `storage/` break the site
 
 | Key | Value in Docker | Why |
 | --- | --- | --- |
-| `DB_HOST` | `host.docker.internal` | MariaDB runs on the host. Its user must accept connections from `172.%`. |
+| `DB_HOST` | `localhost` | with `DB_SOCKET` set, Laravel connects through MariaDB's socket, exactly as without Docker |
+| `DB_SOCKET` | `/run/mysqld/mysqld.sock` | MariaDB's socket on the host, mounted read-only into the containers, so the database user needs no extra grant. (TCP with `DB_HOST=host.docker.internal` works only if the user accepts connections from `172.%`.) |
 | `REDIS_HOST` | `redis` | the `redis` container of this project |
 | `CACHE_DRIVER` | `redis` | the app uses cache tags: `file` and `database` fail, `array` keeps nothing between requests, `phpredis` is not a store name |
 | `APP_TIMEZONE` | e.g. `UTC` | must be set: the event reminder job, which the scheduler runs every minute, fails without it |
 | `FILESYSTEM_DISK` | `public` | uploads stay on the server in `storage/app/public`; `s3` stores them in the `AWS_BUCKET` bucket instead |
 | `HB_BACKEND_PORT` | `8081` (default) | port on 127.0.0.1 that Apache proxies to |
-| `COMPOSE_PROFILES` | `queue` | only if `QUEUE_CONNECTION` is not `sync`: starts the queue worker |
+| `COMPOSE_PROFILES` | empty, `scheduler`, `queue`, or `scheduler,queue` | `scheduler` runs the scheduled jobs, today only the event reminders: real emails to each event's owner and audience. `queue` is only needed if `QUEUE_CONNECTION` is not `sync`. |
+
+**MariaDB restarts.** The containers keep seeing the socket as long as the host does not delete
+and recreate `/run/mysqld`. Check once with `systemctl cat mariadb | grep -i RuntimeDirectory`.
+If it shows `RuntimeDirectory=mysqld` without `RuntimeDirectoryPreserve=yes`, systemd removes the
+folder whenever MariaDB stops (updates included), and the site loses its database until
+`docker compose restart`. Keep the folder with:
+
+```bash
+mkdir -p /etc/systemd/system/mariadb.service.d
+printf '[Service]\nRuntimeDirectoryPreserve=yes\n' > /etc/systemd/system/mariadb.service.d/keep-socket-dir.conf
+systemctl daemon-reload
+```
 
 PHP limits (upload size, memory, `max_input_vars`) are in `docker/php/php.ini`; the Apache site
 inside the container is `docker/apache/vhost.conf`.
@@ -113,28 +126,43 @@ Long jobs run in the background and write a log; follow it with `tail -f` or `do
 
 ### 0. Check the server (read-only, a few seconds)
 
+Every line is short on purpose: long lines get split when copied from some terminals.
+
 ```bash
-{
-echo "== docker"; docker version --format '{{.Server.Version}}'; docker compose version
-echo "== ports 8081/3001"; ss -ltn | grep -E ':(8081|3001)\s' || echo "both free"
-echo "== disk"; df -h /var/www | tail -n 1
-echo "== backend .env"; grep -E '^(APP_ENV|APP_DEBUG|APP_URL|APP_HTTPS|APP_TIMEZONE|DB_HOST|DB_PORT|DB_USERNAME|REDIS_HOST|REDIS_CLIENT|CACHE_DRIVER|SESSION_DRIVER|QUEUE_CONNECTION|FILESYSTEM_DISK|MAIL_MAILER|MAIL_HOST|BROADCAST_DRIVER|AWS_DEFAULT_REGION|AWS_BUCKET)=' /var/www/house-brand/.env
-echo "== keys pointing at this machine"; grep -E '=(127\.0\.0\.1|localhost)' /var/www/house-brand/.env | cut -d= -f1
-echo "== frontend env files"; ls -la /var/www/housebrand-frontend | grep -E ' \.env'
-echo "== frontend URL keys"; cat /var/www/housebrand-frontend/.env* 2>/dev/null | grep -E '^(NODE_ENV|BASE_URL|NEXTAUTH_URL|NEXT_PUBLIC_(PROTOCOL|HOSTNAME|BUCKETHOSTNAME|BACKEND_URL|BASE_URL))='
-echo "== cron"; crontab -l 2>/dev/null | grep -v '^#'; ls /etc/cron.d
-echo "== php"; php -v | head -n 1; grep -hE '^(upload_max_filesize|post_max_size|memory_limit|max_execution_time|max_input_vars)' /etc/php/*/apache2/php.ini 2>/dev/null
-echo "== db users"; mysql -NBe "SELECT user, host FROM mysql.user"
-echo "== firewall"; ufw status 2>/dev/null | head -n 8
-echo "== pm2"; pm2 ls
-echo "== git"; git -C /var/www/house-brand log -1 --format='%h %s'; git -C /var/www/housebrand-frontend log -1 --format='%h %s'
-echo "== sizes"; du -sh /var/www/house-brand/storage /var/www/house-brand/lang
-echo "== apache vhosts"; grep -lE 'hq-staging|staging\.housebrands' /etc/apache2/sites-enabled/*
-echo "== pending migrations"; cd /var/www/house-brand && php artisan migrate:status 2>&1 | grep -iE 'pending|error' | head
-} 2>&1 | tee /tmp/hb-precheck.txt
+cd /var/www/house-brand
+docker version --format '{{.Server.Version}}'; docker compose version
+ss -ltn | grep -E ':(8081|3001)\s' || echo "ports 8081 and 3001 free"
+df -h /var/www | tail -n 1
+for k in APP_ENV APP_DEBUG APP_URL APP_TIMEZONE; do grep "^$k=" .env || echo "$k unset"; done
+for k in DB_HOST DB_PORT DB_USERNAME CACHE_DRIVER; do grep "^$k=" .env || echo "$k unset"; done
+for k in REDIS_CLIENT SESSION_DRIVER QUEUE_CONNECTION; do grep "^$k=" .env || echo "$k unset"; done
+for k in FILESYSTEM_DISK MAIL_MAILER MAIL_HOST; do grep "^$k=" .env || echo "$k unset"; done
+grep -E '=(127\.0\.0\.1|localhost)' .env | cut -d= -f1
+ls -la /var/www/housebrand-frontend | grep -E ' \.env'
+readlink -f public/storage
+ss -ltn | grep ':3306'; ls -la /run/mysqld
+systemctl cat mariadb 2>/dev/null | grep -i runtimedirectory || echo "no RuntimeDirectory"
+crontab -l; crontab -u www-data -l; pm2 ls
+php artisan migrate:status 2>&1 | grep -iE 'pending|error'
+cd /etc/apache2/sites-enabled
+for f in *staging.housebrands.com*.conf; do echo "== $f"; grep -vE '^\s*(#|$)' "$f"; done
+cd /var/www/house-brand
 ```
 
-Send the output to Claude: the DB grant, `.env` and Apache edits below depend on it.
+Then check that a container can log in to MariaDB through its socket, as the app will (the
+password is read from `.env` and never printed):
+
+```bash
+docker pull -q mariadb:11
+U=$(grep '^DB_USERNAME=' .env | cut -d= -f2- | tr -d "\"'")
+P=$(grep '^DB_PASSWORD=' .env | cut -d= -f2- | tr -d "\"'")
+A="--rm -u 33 -v /run/mysqld:/run/mysqld:ro -e MYSQL_PWD"
+MYSQL_PWD="$P" docker run $A mariadb:11 mariadb --skip-ssl -S /run/mysqld/mysqld.sock -u "$U" -NBe "SELECT CURRENT_USER()"
+unset U P A; docker image rm mariadb:11 >/dev/null 2>&1
+```
+
+It should print `<user>@localhost`. The `.env`, Apache and scheduler decisions below depend on
+this output.
 
 ### 1. Copy the S3 uploads to the server (background, ~1–2 minutes)
 
@@ -142,24 +170,27 @@ The bucket holds ~318 MB in ~1,633 files; the app only uses `uploads/`. The copy
 for the running site. If the old `.env` already has `FILESYSTEM_DISK=public` (step 0 shows it),
 images start being served from the local copies; otherwise they keep coming from S3 until step 4.
 
+The copy runs in a detached container, so it carries on if the SSH session drops; `docker wait`
+only waits for it.
+
 ```bash
 cd /var/www/house-brand
-BUCKET="$(grep -E '^AWS_BUCKET=' .env | cut -d= -f2- | tr -d '"')"
-docker run -d --name hb-s3-copy --entrypoint sh \
-  --env-file <(grep -E '^AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|DEFAULT_REGION)=' .env | tr -d '"') \
-  -v /var/www/house-brand/storage/app/public:/target \
-  amazon/aws-cli -c "aws s3 ls s3://$BUCKET/ && aws s3 sync s3://$BUCKET/uploads /target/uploads --no-progress && echo COPY-DONE"
-docker logs -f hb-s3-copy
-```
-
-When the log ends with `COPY-DONE`:
-
-```bash
+B=$(grep '^AWS_BUCKET=' .env | cut -d= -f2- | tr -d "\"'")
+grep -E '^AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|DEFAULT_REGION)=' .env | tr -d "\"'" > /root/hb-aws.env
+V=/var/www/house-brand/storage/app/public:/target
+C="aws s3 ls s3://$B/ >/dev/null && aws s3 sync s3://$B/uploads /target/uploads --no-progress"
+docker run -d --name hb-s3-copy --env-file /root/hb-aws.env -v $V --entrypoint sh amazon/aws-cli -c "$C"
+rm /root/hb-aws.env
+docker wait hb-s3-copy
+docker logs --tail 3 hb-s3-copy
 docker rm hb-s3-copy
-chown -R www-data:www-data /var/www/house-brand/storage/app/public/uploads
-find /var/www/house-brand/storage/app/public/uploads -type f | wc -l     # ≈ 1,633
-curl -s -o /dev/null -w '%{http_code}\n' https://hq-staging.housebrands.com/storage/uploads/products/342/6ac6b8d32b29a.webp   # 200
+chown -R www-data:www-data storage/app/public/uploads
+find storage/app/public/uploads -type f | wc -l
+curl -s -o /dev/null -w '%{http_code}\n' https://hq-staging.housebrands.com/storage/uploads/products/342/6ac6b8d32b29a.webp
 ```
+
+`docker wait` prints `0` when the copy worked, the file count should be about 1,633 and the last
+line `200`.
 
 Leave the admin **File System** setting on S3 for now. Set to Local, the old code saves uploads
 to the default disk. That disk is `storage/app`, which the web cannot reach, unless the old `.env`
@@ -189,16 +220,24 @@ Backend `.env` for Docker (the old folder keeps its own `.env`):
 cd /var/www/html/housebrand/backend
 cp -p .env .env.before-docker
 sed -i -e '$a\' .env      # make sure the last line ends with a newline before appending
-sed -i -E 's/^DB_HOST=.*/DB_HOST=host.docker.internal/; s/^REDIS_HOST=.*/REDIS_HOST=redis/' .env
-if grep -q '^FILESYSTEM_DISK=' .env; then sed -i -E 's/^FILESYSTEM_DISK=.*/FILESYSTEM_DISK=public/' .env; else echo 'FILESYSTEM_DISK=public' >> .env; fi
-grep -q '^APP_TIMEZONE=' .env || echo 'APP_TIMEZONE=UTC' >> .env    # UTC is the app's default anyway
-grep -E '^(DB_HOST|REDIS_HOST|FILESYSTEM_DISK|APP_TIMEZONE|CACHE_DRIVER)=' .env
+sed -i -E 's/^REDIS_HOST=.*/REDIS_HOST=redis/; s/^DB_HOST=.*/DB_HOST=localhost/' .env
+sed -i '/^DB_SOCKET=/d' .env; echo 'DB_SOCKET=/run/mysqld/mysqld.sock' >> .env
+sed -i '/^FILESYSTEM_DISK=/d' .env; echo 'FILESYSTEM_DISK=public' >> .env
+grep -q '^APP_TIMEZONE=' .env || echo 'APP_TIMEZONE=UTC' >> .env    # UTC is the app's default
+grep -E '^(DB_HOST|DB_SOCKET|REDIS_HOST|FILESYSTEM_DISK|APP_TIMEZONE|CACHE_DRIVER)=' .env
 ```
 
-Also from step 0's output: the DB user needs a grant for `172.%` if it only exists for
-`localhost`, any other key pointing at `127.0.0.1`/`localhost` (for example `MAIL_HOST`) becomes
-`host.docker.internal`, and the frontend needs a single `.env` (merge `.env.production` /
-`.env.local` into it if those are what it uses).
+Any other key that points at `127.0.0.1` or `localhost` (step 0 lists them) must become
+`host.docker.internal`, except `DB_HOST`, which the socket makes irrelevant, and
+`MEMCACHED_HOST`, which is unused with `CACHE_DRIVER=redis`.
+
+The frontend reads a single `.env` (it was `.env.production` under PM2; merge `.env.local` into it
+if that exists too):
+
+```bash
+cd /var/www/html/housebrand/frontend
+[ -f .env ] || cp -p .env.production .env
+```
 
 ### 3. Build and start the new containers on the spare ports (background builds)
 
@@ -214,7 +253,7 @@ nohup sh -c 'docker compose build && echo BUILD-OK' > /var/log/housebrand/first-
 tail -f /var/log/housebrand/first-build-frontend.log       # ends with BUILD-OK (5–10 min)
 ```
 
-Start them (backend without the scheduler for now, so scheduled jobs do not run twice):
+Start them (the scheduler stays off unless `COMPOSE_PROFILES` turns it on):
 
 ```bash
 cd /var/www/html/housebrand/backend  && docker compose up -d app redis && docker compose ps
@@ -231,6 +270,20 @@ All three should print 200, and the last line 0. If not: `docker compose logs --
 `/api/bff` address, taken from the request's host. Apache sends the visitor's host;
 `Host: 127.0.0.1:3000` makes the container call itself, since it listens on 3000 inside.)
 
+Back up the database, then run the migrations the old deploys never ran (they called
+`php artisan migrate` without `--force`, which Laravel refuses in production). The old site runs
+the same code and needs them too:
+
+```bash
+cd /var/www/html/housebrand/backend
+U=$(grep '^DB_USERNAME=' .env | cut -d= -f2- | tr -d "\"'")
+P=$(grep '^DB_PASSWORD=' .env | cut -d= -f2- | tr -d "\"'")
+D=$(grep '^DB_DATABASE=' .env | cut -d= -f2- | tr -d "\"'")
+MYSQL_PWD="$P" mysqldump --single-transaction --no-tablespaces -u "$U" "$D" | gzip > /root/hb-db-$(date +%F).sql.gz
+unset U P D; ls -lh /root/hb-db-*.sql.gz
+docker compose run --rm -T --no-deps -u www-data app php artisan migrate --force
+```
+
 ### 4. Switch over
 
 1. Copy what changed on the old site since step 2 (uploads, translations, sessions). The S3 sync
@@ -238,11 +291,11 @@ All three should print 200, and the last line 0. If not: `docker compose logs --
 
    ```bash
    cd /var/www/house-brand
-   BUCKET="$(grep -E '^AWS_BUCKET=' .env | cut -d= -f2- | tr -d '"')"
-   docker run --rm --entrypoint sh \
-     --env-file <(grep -E '^AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|DEFAULT_REGION)=' .env | tr -d '"') \
-     -v /var/www/house-brand/storage/app/public:/target \
-     amazon/aws-cli -c "aws s3 sync s3://$BUCKET/uploads /target/uploads --no-progress"
+   B=$(grep '^AWS_BUCKET=' .env | cut -d= -f2- | tr -d "\"'")
+   grep -E '^AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|DEFAULT_REGION)=' .env | tr -d "\"'" > /root/hb-aws.env
+   V=/var/www/house-brand/storage/app/public:/target
+   docker run --rm --env-file /root/hb-aws.env -v $V amazon/aws-cli s3 sync s3://$B/uploads /target/uploads --no-progress
+   rm /root/hb-aws.env
    rsync -a --ignore-existing /var/www/house-brand/storage/app/ /var/www/html/housebrand/backend/storage/app/
    rsync -a /var/www/house-brand/lang/ /var/www/html/housebrand/backend/lang/
    rsync -a /var/www/house-brand/storage/framework/sessions/ /var/www/html/housebrand/backend/storage/framework/sessions/
@@ -264,8 +317,10 @@ All three should print 200, and the last line 0. If not: `docker compose logs --
 3. Stop the old frontend: `pm2 delete hbrand-frontend && pm2 save` (if `pm2 ls` is then empty:
    `systemctl disable --now pm2-root`).
 
-4. Remove the old `schedule:run` cron line if step 0 showed one, then start the scheduler:
-   `cd /var/www/html/housebrand/backend && docker compose up -d`.
+4. Event reminders: the old setup never ran the scheduler (step 0 found no cron line or other
+   job), so none are sent today. To turn them on, add `COMPOSE_PROFILES=scheduler` to the backend
+   `.env`, then `cd /var/www/html/housebrand/backend && docker compose up -d`. They are real
+   emails to each event's owner and audience.
 
 5. Check in a browser: staging home page, product images (URLs under
    `hq-staging.housebrands.com/storage/...`), admin login, upload a test image (it must appear in
@@ -284,3 +339,4 @@ run `deploy.sh` in the new folders; follow them in the Actions tab or with
   `mysqldump --no-create-info <db> | grep -c 'housebrandp.s3'`.
 - Archive and remove `/var/www/house-brand` and `/var/www/housebrand-frontend`.
 - Deactivate the AWS access key; keep the bucket as a backup for a while, then delete it.
+- Remove the AWS CLI image used for the copy: `docker image rm amazon/aws-cli`.
